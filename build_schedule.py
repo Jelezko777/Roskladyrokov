@@ -182,7 +182,7 @@ def room_disp(r: str) -> str:
 
 def extract_room_from_text(text: str) -> tuple[str, str]:
     """
-    Витягує кабінет із тексту заміни, якщо він там є.
+    Витягує кабінет із тексту заміни або клітинки, якщо він там є.
     Повертає (очищений_текст_без_кабінету, room).
     """
     t = norm(text)
@@ -207,26 +207,39 @@ def extract_room_from_text(text: str) -> tuple[str, str]:
 def parse_table(table) -> dict[int, list[dict]]:
     rows = table.find_all("tr")
     colmap: dict[int, int] = {}
+    room_colmap: dict[int, int] = {}
     header_idx = None
+
     for i, tr in enumerate(rows):
+        cells = tr.find_all(["td", "th"])
         tmp: dict[int, int] = {}
-        for ci, c in enumerate(tr.find_all(["td", "th"])):
+        for ci, c in enumerate(cells):
             d = weekday_from_header(c.get_text(" "))
             if d and d not in tmp:
                 tmp[d] = ci
         if len(tmp) >= 3:
             colmap, header_idx = tmp, i
+            for d, ci in colmap.items():
+                if ci + 1 < len(cells):
+                    nxt_txt = norm(cells[ci + 1].get_text(" ")).lower()
+                    if "каб" in nxt_txt or "ауд" in nxt_txt or nxt_txt == "№":
+                        room_colmap[d] = ci + 1
             break
+
     if header_idx is None:
         raise ParseError("weekday header row not found in group table")
 
-    has_room_subcol = False
-    if header_idx + 1 < len(rows):
-        sub_texts = [norm(c.get_text(" ")).lower() for c in rows[header_idx + 1].find_all(["td", "th"])]
+    has_room_subcol = bool(room_colmap)
+    if not has_room_subcol and header_idx + 1 < len(rows):
+        sub_cells = rows[header_idx + 1].find_all(["td", "th"])
+        sub_texts = [norm(c.get_text(" ")).lower() for c in sub_cells]
         if any("каб" in t or "ауд" in t for t in sub_texts):
             has_room_subcol = True
+            for d, ci in colmap.items():
+                if ci + 1 < len(sub_cells):
+                    room_colmap[d] = ci + 1
 
-    data_start = header_idx + (2 if has_room_subcol else 1)
+    data_start = header_idx + (2 if (not room_colmap and has_room_subcol) else 1)
     days: dict[int, list[dict]] = {d: [] for d in range(1, 6)}
 
     for tr in rows[data_start:]:
@@ -243,9 +256,11 @@ def parse_table(table) -> dict[int, list[dict]]:
             lines = [x for x in cell_lines(cells[ci]) if x not in {".", "-", "—", "–"}]
             if not lines:
                 continue
+
             room = ""
-            if has_room_subcol and ci + 1 < len(cells):
-                room = room_clean(cells[ci + 1].get_text(" "))
+            r_ci = room_colmap.get(d, ci + 1 if has_room_subcol else -1)
+            if 0 <= r_ci < len(cells):
+                room = room_clean(cells[r_ci].get_text(" "))
             else:
                 m_room = re.search(r"(?:каб\.?|ауд\.?)\s*([0-9А-ЯІЇЄа-яіїє/-]+)$", lines[-1], re.I)
                 if m_room and len(lines) >= 2:
@@ -356,9 +371,7 @@ def resolve_room_for_sub(
     current_room: str,
     teacher_index: dict[str, dict],
 ) -> tuple[str, bool]:
-    """
-    Повертає (кабінет, чи_взято_з_розкладу_викладача_приблизно).
-    """
+    """Повертає (кабінет, чи_взято_з_розкладу_викладача_приблизно)."""
     if explicit_room:
         return room_clean(explicit_room), False
 
