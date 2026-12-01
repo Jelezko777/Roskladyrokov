@@ -22,7 +22,6 @@ import os
 import re
 import sys
 import time
-from collections import defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -162,10 +161,12 @@ def table_own_heading(table) -> set[int]:
 
 def room_clean(r: str) -> str:
     r = norm(r).replace("\\", "/").strip(" /")
+    if not r:
+        return ""
     low = r.lower()
-    if low in ("с/з", "спортзал"):
+    if low in ("с/з", "спортзал", "зал"):
         return "спортзал"
-    if low in ("м", "майстерня"):
+    if low in ("м", "майстерня", "майст"):
         return "майстерня"
     return r
 
@@ -173,7 +174,34 @@ def room_clean(r: str) -> str:
 def room_disp(r: str) -> str:
     if not r:
         return ""
+    low = r.lower()
+    if low in ("спортзал", "майстерня") or low.startswith(("каб", "ауд")):
+        return r
     return f"каб. {r}" if r[0].isdigit() else r
+
+
+def extract_room_from_text(text: str) -> tuple[str, str]:
+    """
+    Витягує кабінет із тексту заміни, якщо він там є.
+    Повертає (очищений_текст_без_кабінету, room).
+    """
+    t = norm(text)
+    if not t:
+        return "", ""
+
+    patterns = [
+        r"[\s,;(-]*(?:каб\.?|ауд\.?|к\.?)\s*([0-9]{1,4}[а-яіїєa-z/-]*)\)?$",
+        r"[\s,;(-]*(спортзал|с/з|майстерня)\)?$",
+        r"\s+/\s*([0-9]{1,4}[а-яіїєa-z/-]*)$",
+    ]
+    for pat in patterns:
+        m = re.search(pat, t, flags=re.I)
+        if m:
+            rm = room_clean(m.group(1))
+            cleaned = norm(t[: m.start()]).rstrip(" ,;-(")
+            if rm and cleaned:
+                return cleaned, rm
+    return t, ""
 
 
 def parse_table(table) -> dict[int, list[dict]]:
@@ -227,6 +255,11 @@ def parse_table(table) -> dict[int, list[dict]]:
 
             subject = lines[0]
             teacher = " ".join(lines[1:]) if len(lines) > 1 else ""
+            if not room:
+                teacher, room = extract_room_from_text(teacher)
+            if not room:
+                subject, room = extract_room_from_text(subject)
+
             days[d].append(
                 {"n": n, "subject": subject, "teacher": teacher, "room": room}
             )
@@ -236,39 +269,53 @@ def parse_table(table) -> dict[int, list[dict]]:
 def build_teacher_index(schedule: dict, all_days: list[dict[int, list[dict]]]) -> dict[str, dict]:
     """
     Збирає по кожному ПІБ викладача:
-      - subjects: упорядкований список предметів викладача (спершу з розкладу групи, потім з інших груп)
+      - subjects: упорядкований список предметів викладача
+      - rooms: упорядкований список кабінетів викладача
       - by_lesson_n: {номер_уроку: предмет} для цієї групи
+      - room_by_lesson_n: {номер_уроку: кабінет} для цієї групи
     """
     index: dict[str, dict] = {}
 
     def ensure(t_norm: str) -> dict:
         if t_norm not in index:
-            index[t_norm] = {"subjects": [], "by_lesson_n": {}}
+            index[t_norm] = {
+                "subjects": [],
+                "rooms": [],
+                "by_lesson_n": {},
+                "room_by_lesson_n": {},
+            }
         return index[t_norm]
 
-    # 1. Спочатку розклад самої групи (пріоритет)
-    for dow, items in schedule["days"].items():
+    for _, items in schedule["days"].items():
         for it in items:
             tn = norm_teacher(it.get("teacher", ""))
             subj = norm(it.get("subject", ""))
-            if not tn or not subj:
+            rm = room_clean(it.get("room", ""))
+            if not tn:
                 continue
             rec = ensure(tn)
-            if subj not in rec["subjects"]:
+            if subj and subj not in rec["subjects"]:
                 rec["subjects"].append(subj)
-            rec["by_lesson_n"].setdefault(it["n"], subj)
+            if subj:
+                rec["by_lesson_n"].setdefault(it["n"], subj)
+            if rm and rm not in rec["rooms"]:
+                rec["rooms"].append(rm)
+            if rm:
+                rec["room_by_lesson_n"].setdefault(it["n"], rm)
 
-    # 2. Доповнюємо іншими таблицями з сайту (якщо вчитель веде предмет в іншій групі/день)
     for dmap in all_days:
         for _, items in dmap.items():
             for it in items:
                 tn = norm_teacher(it.get("teacher", ""))
                 subj = norm(it.get("subject", ""))
-                if not tn or not subj:
+                rm = room_clean(it.get("room", ""))
+                if not tn:
                     continue
                 rec = ensure(tn)
-                if subj not in rec["subjects"]:
+                if subj and subj not in rec["subjects"]:
                     rec["subjects"].append(subj)
+                if rm and rm not in rec["rooms"]:
+                    rec["rooms"].append(rm)
 
     return index
 
@@ -280,33 +327,53 @@ def resolve_subject_for_teacher(
     current_teacher: str,
     teacher_index: dict[str, dict],
 ) -> str:
-    """Підбирає предмет за ПІБ викладача з урахуванням кількох предметів у викладача."""
     tn = norm_teacher(teacher_raw)
     cur_tn = norm_teacher(current_teacher)
     rec = teacher_index.get(tn)
 
-    # Якщо поточний урок вже веде цей самий викладач і предмет вказано
     if tn and tn == cur_tn and current_subject and current_subject != "Урок за заміною":
         return current_subject
 
     if rec and rec["subjects"]:
-        # Якщо викладач веде рівно 1 предмет — ставимо його без вагань
         if len(rec["subjects"]) == 1:
             return rec["subjects"][0]
-        # Якщо веде кілька предметів: перевіряємо, чи є цей номер уроку в його графіку цієї групи
         if lesson_n in rec["by_lesson_n"]:
             return rec["by_lesson_n"][lesson_n]
-        # Інакше якщо поточний предмет є у списку предметів цього викладача — лишаємо його
         if current_subject in rec["subjects"]:
             return current_subject
-        # Інакше беремо перший предмет викладача зі списку
         return rec["subjects"][0]
 
-    # Якщо викладача не знайдено в таблиці розкладу, але на цьому уроці вже є предмет
     if current_subject and current_subject != "Урок за заміною":
         return current_subject
 
     return "Урок за заміною"
+
+
+def resolve_room_for_sub(
+    explicit_room: str,
+    teacher_raw: str,
+    lesson_n: int,
+    current_room: str,
+    teacher_index: dict[str, dict],
+) -> tuple[str, bool]:
+    """
+    Повертає (кабінет, чи_взято_з_розкладу_викладача_приблизно).
+    """
+    if explicit_room:
+        return room_clean(explicit_room), False
+
+    tn = norm_teacher(teacher_raw)
+    rec = teacher_index.get(tn)
+    if rec:
+        if lesson_n in rec["room_by_lesson_n"]:
+            return rec["room_by_lesson_n"][lesson_n], True
+        if rec["rooms"]:
+            return rec["rooms"][0], True
+
+    if current_room:
+        return room_clean(current_room), True
+
+    return "", False
 
 
 RE_DATE = re.compile(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?")
@@ -439,15 +506,18 @@ def parse_substitutions(html: str, group: int, today: date) -> dict:
                 if m:
                     recognized += 1
                     if int(m.group("g")) == group:
-                        teacher = norm(m.group("t"))
+                        raw_tail = norm(m.group("t"))
+                        is_cancel = bool(RE_CANCEL.search(raw_tail))
+                        teacher_clean, room_found = (raw_tail, "") if is_cancel else extract_room_from_text(raw_tail)
                         res["subs"].append(
                             {
                                 "lessons": expand_lessons(m.group("l")),
-                                "teacher": teacher,
+                                "teacher": teacher_clean,
+                                "room": room_found,
                                 "absent": hdr["absent"],
                                 "reason": hdr["reason"],
                                 "kind": hdr["kind"],
-                                "cancel": bool(RE_CANCEL.search(teacher)),
+                                "cancel": is_cancel,
                                 "raw": line,
                             }
                         )
@@ -485,13 +555,20 @@ def apply_subst_to_day(d: date, subst: dict | None) -> bool:
     return d.isoweekday() <= 5
 
 
+def format_room_badge(room: str, approx: bool = False) -> str:
+    disp = room_disp(room)
+    if not disp:
+        return "каб. ?"
+    return f"~{disp}" if approx else disp
+
+
 def build_day(d: date, schedule: dict, subst: dict | None):
     dow = d.isoweekday()
     lessons = [dict(x) for x in schedule["days"].get(dow, [])] if dow <= 5 else []
     t_index = schedule.get("teacher_index", {})
 
     for l in lessons:
-        l.update(status="ok", old_teacher="", note="")
+        l.update(status="ok", old_teacher="", note="", room_approx=False)
 
     mode, notes = None, []
     if apply_subst_to_day(d, subst):
@@ -507,6 +584,7 @@ def build_day(d: date, schedule: dict, subst: dict | None):
 
                 prev_teacher = l["teacher"] if l else ""
                 prev_subject = l["subject"] if l else ""
+                prev_room = l["room"] if l else ""
                 new_teacher = s["teacher"]
                 new_subject = resolve_subject_for_teacher(
                     teacher_raw=new_teacher,
@@ -515,13 +593,21 @@ def build_day(d: date, schedule: dict, subst: dict | None):
                     current_teacher=prev_teacher,
                     teacher_index=t_index,
                 )
+                new_room, room_approx = resolve_room_for_sub(
+                    explicit_room=s.get("room", ""),
+                    teacher_raw=new_teacher,
+                    lesson_n=n,
+                    current_room=prev_room,
+                    teacher_index=t_index,
+                )
 
                 if l is None:
                     l = {
                         "n": n,
                         "subject": new_subject,
                         "teacher": new_teacher,
-                        "room": "",
+                        "room": new_room,
+                        "room_approx": room_approx,
                         "status": "added",
                         "old_teacher": "",
                         "note": s["reason"],
@@ -532,6 +618,8 @@ def build_day(d: date, schedule: dict, subst: dict | None):
                     l["old_teacher"] = prev_teacher
                     l["subject"] = new_subject
                     l["teacher"] = new_teacher
+                    l["room"] = new_room
+                    l["room_approx"] = room_approx
                     l["status"] = "swap" if s["kind"] == "swap" else "replaced"
                     l["note"] = s["reason"]
 
@@ -539,6 +627,7 @@ def build_day(d: date, schedule: dict, subst: dict | None):
     lessons.sort(key=lambda x: x["n"])
     for l in lessons:
         l["start"], l["end"] = BELLS[l["n"]]
+        l["room_text"] = format_room_badge(l.get("room", ""), bool(l.get("room_approx")))
         l["line"] = line_text(l)
         l["card"] = card_text(l)
     return lessons, mode, notes
@@ -546,10 +635,7 @@ def build_day(d: date, schedule: dict, subst: dict | None):
 
 def line_text(l: dict) -> str:
     s = (MARK[l["status"]] + " ") if MARK[l["status"]] else ""
-    s += f'{l["n"]}  {l["start"]}  {l["subject"]}'
-    room = room_disp(l["room"])
-    if room:
-        s += f" · {room}"
+    s += f'{l["n"]}  {l["start"]}  {l["subject"]}  [{l["room_text"]}]'
     if l["status"] in ("replaced", "swap", "added") and l["teacher"]:
         s += f' → {l["teacher"]}'
     if l["status"] == "cancelled":
@@ -558,12 +644,10 @@ def line_text(l: dict) -> str:
 
 
 def card_text(l: dict) -> str:
-    out = [f'{l["n"]} урок · {l["subject"]}']
-    t = f'{l["start"]}–{l["end"]}'
-    room = room_disp(l["room"])
-    if room:
-        t += f" · {room}"
-    out.append(t)
+    out = [
+        f'{l["n"]} урок · {l["subject"]}',
+        f'📍 {l["room_text"]} · {l["start"]}–{l["end"]}',
+    ]
     st = l["status"]
     if st == "ok":
         if l["teacher"]:
@@ -647,7 +731,7 @@ def day_json(d: date, schedule: dict, subst: dict | None, group: int) -> dict:
         "lookup": lookup_table(lessons),
         "lessons": [
             {k: l[k] for k in ("n", "start", "end", "subject", "teacher", "room",
-                               "status", "old_teacher", "line", "card")}
+                               "room_text", "status", "old_teacher", "line", "card")}
             for l in lessons
         ],
     }
