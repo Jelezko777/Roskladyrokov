@@ -13,8 +13,6 @@ build_schedule.py - розклад + заміни ВХПТУ №5 (м. Вінн�
 
 Запуск:
   GROUP=9 OUT_DIR=data python build_schedule.py
-Тест без мережі:
-  python build_schedule.py --schedule-file r.html --subst-file z.html --now 2026-12-01T10:00
 """
 from __future__ import annotations
 
@@ -24,6 +22,7 @@ import os
 import re
 import sys
 import time
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -55,6 +54,13 @@ class ParseError(RuntimeError):
 def norm(s) -> str:
     s = (s or "").replace("\xa0", " ").replace("\u200b", "")
     return re.sub(r"[ \t]+", " ", s).strip()
+
+
+def norm_teacher(t: str) -> str:
+    """Нормалізує ПІБ викладача для порівняння: 'Дремлюга С.О.' -> 'дремлюга с о'."""
+    t = norm(t).lower().replace("’", "'").replace("`", "'")
+    t = re.sub(r"[.,;:]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def to_min(hhmm: str) -> int:
@@ -186,7 +192,6 @@ def parse_table(table) -> dict[int, list[dict]]:
     if header_idx is None:
         raise ParseError("weekday header row not found in group table")
 
-    # Перевіряємо, чи є окремий підзаголовок "каб." під днем тижня
     has_room_subcol = False
     if header_idx + 1 < len(rows):
         sub_texts = [norm(c.get_text(" ")).lower() for c in rows[header_idx + 1].find_all(["td", "th"])]
@@ -214,7 +219,6 @@ def parse_table(table) -> dict[int, list[dict]]:
             if has_room_subcol and ci + 1 < len(cells):
                 room = room_clean(cells[ci + 1].get_text(" "))
             else:
-                # Якщо кабінет вказано останнім рядком у клітинці предмета/викладача
                 m_room = re.search(r"(?:каб\.?|ауд\.?)\s*([0-9А-ЯІЇЄа-яіїє/-]+)$", lines[-1], re.I)
                 if m_room and len(lines) >= 2:
                     room = room_clean(m_room.group(1))
@@ -227,6 +231,82 @@ def parse_table(table) -> dict[int, list[dict]]:
                 {"n": n, "subject": subject, "teacher": teacher, "room": room}
             )
     return days
+
+
+def build_teacher_index(schedule: dict, all_days: list[dict[int, list[dict]]]) -> dict[str, dict]:
+    """
+    Збирає по кожному ПІБ викладача:
+      - subjects: упорядкований список предметів викладача (спершу з розкладу групи, потім з інших груп)
+      - by_lesson_n: {номер_уроку: предмет} для цієї групи
+    """
+    index: dict[str, dict] = {}
+
+    def ensure(t_norm: str) -> dict:
+        if t_norm not in index:
+            index[t_norm] = {"subjects": [], "by_lesson_n": {}}
+        return index[t_norm]
+
+    # 1. Спочатку розклад самої групи (пріоритет)
+    for dow, items in schedule["days"].items():
+        for it in items:
+            tn = norm_teacher(it.get("teacher", ""))
+            subj = norm(it.get("subject", ""))
+            if not tn or not subj:
+                continue
+            rec = ensure(tn)
+            if subj not in rec["subjects"]:
+                rec["subjects"].append(subj)
+            rec["by_lesson_n"].setdefault(it["n"], subj)
+
+    # 2. Доповнюємо іншими таблицями з сайту (якщо вчитель веде предмет в іншій групі/день)
+    for dmap in all_days:
+        for _, items in dmap.items():
+            for it in items:
+                tn = norm_teacher(it.get("teacher", ""))
+                subj = norm(it.get("subject", ""))
+                if not tn or not subj:
+                    continue
+                rec = ensure(tn)
+                if subj not in rec["subjects"]:
+                    rec["subjects"].append(subj)
+
+    return index
+
+
+def resolve_subject_for_teacher(
+    teacher_raw: str,
+    lesson_n: int,
+    current_subject: str,
+    current_teacher: str,
+    teacher_index: dict[str, dict],
+) -> str:
+    """Підбирає предмет за ПІБ викладача з урахуванням кількох предметів у викладача."""
+    tn = norm_teacher(teacher_raw)
+    cur_tn = norm_teacher(current_teacher)
+    rec = teacher_index.get(tn)
+
+    # Якщо поточний урок вже веде цей самий викладач і предмет вказано
+    if tn and tn == cur_tn and current_subject and current_subject != "Урок за заміною":
+        return current_subject
+
+    if rec and rec["subjects"]:
+        # Якщо викладач веде рівно 1 предмет — ставимо його без вагань
+        if len(rec["subjects"]) == 1:
+            return rec["subjects"][0]
+        # Якщо веде кілька предметів: перевіряємо, чи є цей номер уроку в його графіку цієї групи
+        if lesson_n in rec["by_lesson_n"]:
+            return rec["by_lesson_n"][lesson_n]
+        # Інакше якщо поточний предмет є у списку предметів цього викладача — лишаємо його
+        if current_subject in rec["subjects"]:
+            return current_subject
+        # Інакше беремо перший предмет викладача зі списку
+        return rec["subjects"][0]
+
+    # Якщо викладача не знайдено в таблиці розкладу, але на цьому уроці вже є предмет
+    if current_subject and current_subject != "Урок за заміною":
+        return current_subject
+
+    return "Урок за заміною"
 
 
 RE_DATE = re.compile(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?")
@@ -262,14 +342,25 @@ def parse_schedule(html: str, group: int) -> dict:
     soup = BeautifulSoup(html, "html.parser")
     found = []
     target = None
+    all_parsed_days: list[dict[int, list[dict]]] = []
+
     for table in soup.find_all("table"):
         nums = table_own_heading(table) | table_group_numbers(table)
         found.append(sorted(nums))
-        if group in nums and target is None:
-            target = table
+        try:
+            parsed = parse_table(table)
+            all_parsed_days.append(parsed)
+        except ParseError:
+            parsed = None
+        if group in nums and target is None and parsed is not None:
+            target = parsed
+
     if target is None:
         raise ParseError(f"group {group} not found; headings seen: {found}")
-    return {"title": page_title(soup), "days": parse_table(target)}
+
+    group_sched = {"title": page_title(soup), "days": target}
+    group_sched["teacher_index"] = build_teacher_index(group_sched, all_parsed_days)
+    return group_sched
 
 
 LESSONS = r"\d{1,2}(?:\s*(?:[,;]|[-–—])\s*\d{1,2})*"
@@ -389,8 +480,6 @@ def parse_substitutions(html: str, group: int, today: date) -> dict:
 def apply_subst_to_day(d: date, subst: dict | None) -> bool:
     if not subst:
         return False
-    # Якщо дата в замінах розпізнана — застосовуємо тільки в цей день;
-    # якщо дату на сторінці не вказано, застосовуємо до поточного/найближчого навчального дня
     if subst.get("date") is not None:
         return subst["date"] == d
     return d.isoweekday() <= 5
@@ -399,8 +488,11 @@ def apply_subst_to_day(d: date, subst: dict | None) -> bool:
 def build_day(d: date, schedule: dict, subst: dict | None):
     dow = d.isoweekday()
     lessons = [dict(x) for x in schedule["days"].get(dow, [])] if dow <= 5 else []
+    t_index = schedule.get("teacher_index", {})
+
     for l in lessons:
         l.update(status="ok", old_teacher="", note="")
+
     mode, notes = None, []
     if apply_subst_to_day(d, subst):
         mode, notes = subst["mode"], list(subst["notes"])
@@ -412,11 +504,23 @@ def build_day(d: date, schedule: dict, subst: dict | None):
                     if l:
                         l["status"], l["note"] = "cancelled", s["teacher"]
                     continue
+
+                prev_teacher = l["teacher"] if l else ""
+                prev_subject = l["subject"] if l else ""
+                new_teacher = s["teacher"]
+                new_subject = resolve_subject_for_teacher(
+                    teacher_raw=new_teacher,
+                    lesson_n=n,
+                    current_subject=prev_subject,
+                    current_teacher=prev_teacher,
+                    teacher_index=t_index,
+                )
+
                 if l is None:
                     l = {
                         "n": n,
-                        "subject": "Урок за заміною",
-                        "teacher": s["teacher"],
+                        "subject": new_subject,
+                        "teacher": new_teacher,
                         "room": "",
                         "status": "added",
                         "old_teacher": "",
@@ -425,10 +529,12 @@ def build_day(d: date, schedule: dict, subst: dict | None):
                     lessons.append(l)
                     by_n[n] = l
                 else:
-                    l["old_teacher"] = l["teacher"]
-                    l["teacher"] = s["teacher"]
+                    l["old_teacher"] = prev_teacher
+                    l["subject"] = new_subject
+                    l["teacher"] = new_teacher
                     l["status"] = "swap" if s["kind"] == "swap" else "replaced"
                     l["note"] = s["reason"]
+
     lessons = [l for l in lessons if l["n"] in BELLS]
     lessons.sort(key=lambda x: x["n"])
     for l in lessons:
@@ -452,7 +558,7 @@ def line_text(l: dict) -> str:
 
 
 def card_text(l: dict) -> str:
-    out = [l["subject"]]
+    out = [f'{l["n"]} урок · {l["subject"]}']
     t = f'{l["start"]}–{l["end"]}'
     room = room_disp(l["room"])
     if room:
@@ -583,7 +689,6 @@ def main() -> int:
 
     os.makedirs(a.out, exist_ok=True)
     files = {}
-    # Поточна тижнева сітка w1..w7 (1 = Пн ... 7 = Нд) навколо поточної неділі
     monday = today - timedelta(days=today.isoweekday() - 1)
     for dow in range(1, 8):
         d = monday + timedelta(days=dow - 1)
