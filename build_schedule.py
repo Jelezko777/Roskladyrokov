@@ -203,7 +203,6 @@ def extract_room_from_text(text: str) -> tuple[str, str]:
 
 
 def expand_row_cells(tr, active_rowspans: dict[int, tuple[object, int]]) -> list[tuple[int, object]]:
-    """Розгортає рядок таблиці з урахуванням rowspan попередніх рядків -> [(col_idx, cell_el), ...]."""
     raw_cells = tr.find_all(["td", "th"])
     result: list[tuple[int, object]] = []
     raw_idx = 0
@@ -269,8 +268,10 @@ def parse_table(table) -> dict[int, list[dict]]:
     if not has_room_subcol and header_idx + 1 < len(rows):
         sub_spans: dict[int, tuple[object, int]] = {}
         sub_expanded = dict(expand_row_cells(rows[header_idx + 1], sub_spans))
-        if any("каб" in norm(c.get_text(" ")).lower() or "ауд" in norm(c.get_text(" ")).lower()
-               for c in sub_expanded.values()):
+        if any(
+            "каб" in norm(c.get_text(" ")).lower() or "ауд" in norm(c.get_text(" ")).lower()
+            for c in sub_expanded.values()
+        ):
             has_room_subcol = True
             for d, ci in colmap.items():
                 if ci + 1 in sub_expanded:
@@ -310,7 +311,9 @@ def parse_table(table) -> dict[int, list[dict]]:
                 m_room = re.search(r"(?:каб\.?|ауд\.?)\s*([0-9А-ЯІЇЄа-яіїє/-]+)$", lines[-1], re.I)
                 if m_room and len(lines) >= 2:
                     room = room_clean(m_room.group(1))
-                    lines[-1] = norm(re.sub(r"(?:каб\.?|ауд\.?)\s*[0-9А-ЯІЇЄа-яіїє/-]+$", "", lines[-1], flags=re.I))
+                    lines[-1] = norm(
+                        re.sub(r"(?:каб\.?|ауд\.?)\s*[0-9А-ЯІЇЄа-яіїє/-]+$", "", lines[-1], flags=re.I)
+                    )
                     lines = [x for x in lines if x]
 
             subject = lines[0]
@@ -320,9 +323,7 @@ def parse_table(table) -> dict[int, list[dict]]:
             if not room:
                 subject, room = extract_room_from_text(subject)
 
-            days[d].append(
-                {"n": n, "subject": subject, "teacher": teacher, "room": room}
-            )
+            days[d].append({"n": n, "subject": subject, "teacher": teacher, "room": room})
     return days
 
 
@@ -558,7 +559,9 @@ def parse_substitutions(html: str, group: int, today: date) -> dict:
                     if int(m.group("g")) == group:
                         raw_tail = norm(m.group("t"))
                         is_cancel = bool(RE_CANCEL.search(raw_tail))
-                        teacher_clean, room_found = (raw_tail, "") if is_cancel else extract_room_from_text(raw_tail)
+                        teacher_clean, room_found = (
+                            (raw_tail, "") if is_cancel else extract_room_from_text(raw_tail)
+                        )
                         res["subs"].append(
                             {
                                 "lessons": expand_lessons(m.group("l")),
@@ -688,8 +691,11 @@ def line_text(l: dict) -> str:
     s += f'{l["n"]}  {l["start"]}  {l["subject"]}'
     if l.get("room_text"):
         s += f'  [{l["room_text"]}]'
-    if l["status"] in ("replaced", "swap", "added") and l["teacher"]:
-        s += f' → {l["teacher"]}'
+    if l.get("teacher"):
+        if l["status"] in ("replaced", "swap", "added"):
+            s += f' → {l["teacher"]}'
+        elif l["status"] != "cancelled":
+            s += f' · {l["teacher"]}'
     if l["status"] == "cancelled":
         s += " (ВІДМІНЕНО)"
     return s
