@@ -1,10 +1,11 @@
 name: Update Schedule
 
 on:
+  push:
+    branches: [ "main" ]
   schedule:
-    # Запуск каждые 30 минут с Пн по Пт (в UTC: 04:00–16:30 = 06:00–18:30 по Киеву)
     - cron: '*/30 4-16 * * 1-5'
-  workflow_dispatch: # Кнопка ручного запуска во вкладке Actions
+  workflow_dispatch:
 
 permissions:
   contents: write
