@@ -124,6 +124,8 @@ def weekday_from_header(text: str):
         return 4
     if "ятн" in t:
         return 5
+    if "субот" in t or "субб" in t:
+        return 6
     return None
 
 
@@ -181,10 +183,6 @@ def room_disp(r: str) -> str:
 
 
 def extract_room_from_text(text: str) -> tuple[str, str]:
-    """
-    Витягує кабінет із тексту заміни або клітинки, якщо він там є.
-    Повертає (очищений_текст_без_кабінету, room).
-    """
     t = norm(text)
     if not t:
         return "", ""
@@ -204,24 +202,62 @@ def extract_room_from_text(text: str) -> tuple[str, str]:
     return t, ""
 
 
+def expand_row_cells(tr, active_rowspans: dict[int, tuple[object, int]]) -> list[tuple[int, object]]:
+    """Розгортає рядок таблиці з урахуванням rowspan попередніх рядків -> [(col_idx, cell_el), ...]."""
+    raw_cells = tr.find_all(["td", "th"])
+    result: list[tuple[int, object]] = []
+    raw_idx = 0
+    col_idx = 0
+
+    while raw_idx < len(raw_cells) or col_idx in active_rowspans:
+        if col_idx in active_rowspans:
+            el, rem = active_rowspans[col_idx]
+            result.append((col_idx, el))
+            if rem - 1 <= 0:
+                del active_rowspans[col_idx]
+            else:
+                active_rowspans[col_idx] = (el, rem - 1)
+            col_idx += 1
+            continue
+
+        if raw_idx >= len(raw_cells):
+            break
+
+        el = raw_cells[raw_idx]
+        raw_idx += 1
+        colspan = max(1, int(el.get("colspan") or 1))
+        rowspan = max(1, int(el.get("rowspan") or 1))
+
+        for k in range(colspan):
+            c_i = col_idx + k
+            result.append((c_i, el))
+            if rowspan > 1:
+                active_rowspans[c_i] = (el, rowspan - 1)
+        col_idx += colspan
+
+    return result
+
+
 def parse_table(table) -> dict[int, list[dict]]:
     rows = table.find_all("tr")
     colmap: dict[int, int] = {}
     room_colmap: dict[int, int] = {}
     header_idx = None
 
+    active_hdr_spans: dict[int, tuple[object, int]] = {}
     for i, tr in enumerate(rows):
-        cells = tr.find_all(["td", "th"])
+        expanded = expand_row_cells(tr, active_hdr_spans)
         tmp: dict[int, int] = {}
-        for ci, c in enumerate(cells):
+        for ci, c in expanded:
             d = weekday_from_header(c.get_text(" "))
             if d and d not in tmp:
                 tmp[d] = ci
-        if len(tmp) >= 3:
+        if len(tmp) >= 2:
             colmap, header_idx = tmp, i
+            cell_by_col = dict(expanded)
             for d, ci in colmap.items():
-                if ci + 1 < len(cells):
-                    nxt_txt = norm(cells[ci + 1].get_text(" ")).lower()
+                if ci + 1 in cell_by_col:
+                    nxt_txt = norm(cell_by_col[ci + 1].get_text(" ")).lower()
                     if "каб" in nxt_txt or "ауд" in nxt_txt or nxt_txt == "№":
                         room_colmap[d] = ci + 1
             break
@@ -231,36 +267,45 @@ def parse_table(table) -> dict[int, list[dict]]:
 
     has_room_subcol = bool(room_colmap)
     if not has_room_subcol and header_idx + 1 < len(rows):
-        sub_cells = rows[header_idx + 1].find_all(["td", "th"])
-        sub_texts = [norm(c.get_text(" ")).lower() for c in sub_cells]
-        if any("каб" in t or "ауд" in t for t in sub_texts):
+        sub_spans: dict[int, tuple[object, int]] = {}
+        sub_expanded = dict(expand_row_cells(rows[header_idx + 1], sub_spans))
+        if any("каб" in norm(c.get_text(" ")).lower() or "ауд" in norm(c.get_text(" ")).lower()
+               for c in sub_expanded.values()):
             has_room_subcol = True
             for d, ci in colmap.items():
-                if ci + 1 < len(sub_cells):
+                if ci + 1 in sub_expanded:
                     room_colmap[d] = ci + 1
 
     data_start = header_idx + (2 if (not room_colmap and has_room_subcol) else 1)
-    days: dict[int, list[dict]] = {d: [] for d in range(1, 6)}
+    days: dict[int, list[dict]] = {d: [] for d in range(1, 7)}
+    active_data_spans: dict[int, tuple[object, int]] = {}
 
     for tr in rows[data_start:]:
-        cells = tr.find_all(["td", "th"])
-        if not cells:
+        expanded = expand_row_cells(tr, active_data_spans)
+        if not expanded:
             continue
-        m = re.search(r"\d+", cells[0].get_text(" "))
+        cell_by_col = dict(expanded)
+        first_cell = cell_by_col.get(0)
+        if first_cell is None:
+            continue
+        m = re.search(r"\d+", first_cell.get_text(" "))
         if not m:
             continue
         n = int(m.group())
+
         for d, ci in colmap.items():
-            if ci >= len(cells):
+            cell = cell_by_col.get(ci)
+            if cell is None:
                 continue
-            lines = [x for x in cell_lines(cells[ci]) if x not in {".", "-", "—", "–"}]
+            lines = [x for x in cell_lines(cell) if x not in {".", "-", "—", "–"}]
             if not lines:
                 continue
 
             room = ""
             r_ci = room_colmap.get(d, ci + 1 if has_room_subcol else -1)
-            if 0 <= r_ci < len(cells):
-                room = room_clean(cells[r_ci].get_text(" "))
+            r_cell = cell_by_col.get(r_ci) if r_ci >= 0 else None
+            if r_cell is not None:
+                room = room_clean(r_cell.get_text(" "))
             else:
                 m_room = re.search(r"(?:каб\.?|ауд\.?)\s*([0-9А-ЯІЇЄа-яіїє/-]+)$", lines[-1], re.I)
                 if m_room and len(lines) >= 2:
@@ -282,13 +327,6 @@ def parse_table(table) -> dict[int, list[dict]]:
 
 
 def build_teacher_index(schedule: dict, all_days: list[dict[int, list[dict]]]) -> dict[str, dict]:
-    """
-    Збирає по кожному ПІБ викладача:
-      - subjects: упорядкований список предметів викладача
-      - rooms: упорядкований список кабінетів викладача
-      - by_lesson_n: {номер_уроку: предмет} для цієї групи
-      - room_by_lesson_n: {номер_уроку: кабінет} для цієї групи
-    """
     index: dict[str, dict] = {}
 
     def ensure(t_norm: str) -> dict:
@@ -371,7 +409,6 @@ def resolve_room_for_sub(
     current_room: str,
     teacher_index: dict[str, dict],
 ) -> tuple[str, bool]:
-    """Повертає (кабінет, чи_взято_з_розкладу_викладача_приблизно)."""
     if explicit_room:
         return room_clean(explicit_room), False
 
@@ -565,19 +602,19 @@ def apply_subst_to_day(d: date, subst: dict | None) -> bool:
         return False
     if subst.get("date") is not None:
         return subst["date"] == d
-    return d.isoweekday() <= 5
+    return d.isoweekday() <= 6
 
 
 def format_room_badge(room: str, approx: bool = False) -> str:
     disp = room_disp(room)
     if not disp:
-        return "каб. ?"
+        return ""
     return f"~{disp}" if approx else disp
 
 
 def build_day(d: date, schedule: dict, subst: dict | None):
     dow = d.isoweekday()
-    lessons = [dict(x) for x in schedule["days"].get(dow, [])] if dow <= 5 else []
+    lessons = [dict(x) for x in schedule["days"].get(dow, [])] if dow <= 6 else []
     t_index = schedule.get("teacher_index", {})
 
     for l in lessons:
@@ -648,7 +685,9 @@ def build_day(d: date, schedule: dict, subst: dict | None):
 
 def line_text(l: dict) -> str:
     s = (MARK[l["status"]] + " ") if MARK[l["status"]] else ""
-    s += f'{l["n"]}  {l["start"]}  {l["subject"]}  [{l["room_text"]}]'
+    s += f'{l["n"]}  {l["start"]}  {l["subject"]}'
+    if l.get("room_text"):
+        s += f'  [{l["room_text"]}]'
     if l["status"] in ("replaced", "swap", "added") and l["teacher"]:
         s += f' → {l["teacher"]}'
     if l["status"] == "cancelled":
@@ -657,9 +696,10 @@ def line_text(l: dict) -> str:
 
 
 def card_text(l: dict) -> str:
+    loc = f'📍 {l["room_text"]} · ' if l.get("room_text") else ""
     out = [
         f'{l["n"]} урок · {l["subject"]}',
-        f'📍 {l["room_text"]} · {l["start"]}–{l["end"]}',
+        f'{loc}{l["start"]}–{l["end"]}'.strip(),
     ]
     st = l["status"]
     if st == "ok":
@@ -699,7 +739,7 @@ def day_end_min(lessons: list[dict]) -> int:
 def find_next_study_day(from_date: date, schedule: dict, subst: dict | None) -> date:
     for offset in range(1, 15):
         cand = from_date + timedelta(days=offset)
-        if cand.isoweekday() <= 5:
+        if cand.isoweekday() <= 6:
             ls, _, _ = build_day(cand, schedule, subst)
             if any(x["status"] != "cancelled" for x in ls):
                 return cand
@@ -781,7 +821,7 @@ def main() -> int:
 
     t_lessons, _, _ = build_day(today, schedule, subst)
     t_end = day_end_min(t_lessons)
-    active_today = today.isoweekday() <= 5 and t_end > 0 and minutes < t_end
+    active_today = today.isoweekday() <= 6 and t_end > 0 and minutes < t_end
     current_day = today if active_today else find_next_study_day(today, schedule, subst)
 
     os.makedirs(a.out, exist_ok=True)
@@ -811,7 +851,7 @@ def main() -> int:
             json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
 
     print(f"group={group} current_day={current_day} subst_date={files['meta.json']['subst_date']}")
-    for dow in range(1, 6):
+    for dow in range(1, 7):
         w = files[f"w{dow}.json"]
         print(f"  w{dow} {w['date']} {w['label']} lessons={len(w['lessons'])} end_min={w['end_min']} {w['badge']}")
     return 0
